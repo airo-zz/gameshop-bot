@@ -92,7 +92,7 @@ async def initiate_payment(
             payment_id=data.get("payment_id"),
         )
 
-    # Внешний шлюз: карта — Platega, СБП / крипта — Coinso (payment_service.gateway_for).
+    # Внешний шлюз по способу — payment_service.gateway_for (Platega / Coinso).
     if method in ("sbp", "card", "crypto"):
         source = body.source if body else "miniapp"
         use_balance = bool(body and body.use_balance)

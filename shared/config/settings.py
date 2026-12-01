@@ -130,6 +130,10 @@ class PaymentSettings(BaseSettings):
     COINSO_PROJECT_ID: str = ""
     COINSO_SECRET_KEY: str = ""
     COINSO_BASE_URL: str = "https://coinso.io/api"
+    # Выключатель Coinso: 01.12.2026 СБП / крипта временно возвращены на Platega
+    # (оплаты через Coinso не проходили). Вернуть — COINSO_ENABLED=true в .env
+    # и наценки СБП 0% / крипта 2% в «Ценах».
+    COINSO_ENABLED: bool = False
     # Тестовый режим проекта Coinso: true — тестовые платежи подтверждают заказ
     # (для проверки цепочки). В бою false — test_mode-платежи игнорируются.
     COINSO_ACCEPT_TEST: bool = False

@@ -7,8 +7,8 @@ api/services/payment_service.py
   topup_external         пополнение баланса через внешний шлюз
   handle_platega_webhook подтверждение / отмена платежа от Platega
   handle_coinso_webhook  подтверждение / отмена платежа от Coinso
-Шлюз по способу (gateway_for): карта — Platega; СБП и крипта — Coinso, пока он
-настроен (иначе тоже Platega).
+Шлюз по способу (gateway_for): карта — Platega; СБП и крипта — Coinso, если он
+включён (COINSO_ENABLED) и настроен, иначе тоже Platega.
 Подробно — docs/ORDERS_AND_PAYMENTS.md.
 ─────────────────────────────────────────────────────────────────────────────
 """
@@ -53,8 +53,18 @@ COINSO_METHODS: dict[str, str] = {
 }
 
 
+# Комиссия Platega по способу, %. Platega добавляет её клиенту СВЕРХУ присланной
+# суммы: клиент платит sent × (1 + fee). Клиенту оставляем только наценку способа
+# из «Цен» (сейчас — половина комиссии), остальное берём на себя: см. _platega_amount.
+PLATEGA_FEE_PERCENT: dict[str, Decimal] = {
+    "sbp": Decimal("8.5"),
+    "card": Decimal("9.5"),
+    "crypto": Decimal("5"),
+}
+
+
 def coinso_enabled() -> bool:
-    return bool(settings.COINSO_PROJECT_ID and settings.COINSO_SECRET_KEY)
+    return settings.COINSO_ENABLED and bool(settings.COINSO_PROJECT_ID and settings.COINSO_SECRET_KEY)
 
 
 def gateway_for(method_value: str) -> str:
@@ -219,7 +229,18 @@ class PaymentService:
         disp = markups[DISPLAY_GROUP]
         return Decimal(str(method_total(float(amount), disp, markups.get(method_group(method_value), disp))))
 
-    # ── 2a. Platega (карта) ───────────────────────────────────────────────────
+    async def _platega_amount(self, amount: Decimal, method_value: str) -> Decimal:
+        """Сумма для Platega, чтобы клиент заплатил ровно amount + наценка способа.
+
+        Platega сама добавляет клиенту свою комиссию (sent × (1 + fee)), поэтому
+        шлём (amount с наценкой) / (1 + fee). Разницу между комиссией и наценкой
+        способа покрывает магазин.
+        """
+        total = await self._with_method_markup(amount, method_value)
+        fee = PLATEGA_FEE_PERCENT.get(method_value, Decimal("0"))
+        return (total / (1 + fee / 100)).quantize(Decimal("0.01"))
+
+    # ── 2a. Platega (карта; СБП / крипта, пока выключен Coinso) ───────────────
 
     async def _platega_headers(self) -> dict:
         return {
@@ -248,16 +269,16 @@ class PaymentService:
         if code is None:
             raise ValueError("Неподдерживаемый метод Platega")
 
-        # В Platega уходит БАЗОВАЯ цена магазина (subtotal − скидка), БЕЗ нашей
-        # наценки метода: комиссию за способ Platega добавляет клиенту сама.
-        # Иначе комиссия бралась бы дважды (наша наценка + комиссия Platega).
-        payment, base_amount = await self._prepare_external(order, user, method_value, source, use_balance)
-        payment.amount = base_amount
+        # Комиссию Platega добавляет клиенту сама — шлём сумму, после которой
+        # клиент платит ровно цену чекаута (база + наценка способа), см. _platega_amount.
+        payment, rest = await self._prepare_external(order, user, method_value, source, use_balance)
+        sent = await self._platega_amount(rest, method_value)
+        payment.amount = sent
 
         return_url, failed_url = _return_urls(source, f"/orders/{order.id}", "success=1", "")
         payload = {
             "paymentMethod": code,
-            "paymentDetails": {"amount": float(base_amount), "currency": "RUB"},
+            "paymentDetails": {"amount": float(sent), "currency": "RUB"},
             "description": f"Заказ {order.order_number} — {settings.SHOP_NAME}",
             "return": return_url,
             "failedUrl": failed_url,
@@ -542,14 +563,8 @@ class PaymentService:
             if topup.status in ("credited", "chargeback"):
                 return True  # Идемпотентность
             if outcome == "paid":
-                # Зачисляем всегда серверную сумму (topup.amount), не из webhook.
-                # У Platega к оплате = зачислению — расхождение пишем в аудит-лог.
-                # У Coinso к оплате уходит сумма с наценкой способа — не сверяем.
-                if provider == "platega" and not self._amounts_match(amount, topup.amount):
-                    logger.error(
-                        "%s topup amount mismatch: webhook=%s expected=%s ext=%s",
-                        provider, amount, topup.amount, external_id,
-                    )
+                # Зачисляем всегда серверную сумму (topup.amount), не из webhook:
+                # в шлюз уходит сумма с наценкой / за вычетом комиссии — не сверяем.
                 await self._credit_balance_topup(
                     topup.user_id, topup.amount, provider, external_id
                 )
@@ -666,10 +681,12 @@ class PaymentService:
 
         # Возврат на экран баланса той сборки, откуда пополняли
         # (сайт: /balance, miniapp: /app/balance, бот: чат бота).
+        # Зачисляем amount_rub; клиент платит его с наценкой способа (как у Coinso).
+        sent = await self._platega_amount(amount_rub, method_value)
         return_url, failed_url = _return_urls(source, "/balance", "topup=success", "topup=failed")
         payload = {
             "paymentMethod": code,
-            "paymentDetails": {"amount": float(amount_rub), "currency": "RUB"},
+            "paymentDetails": {"amount": float(sent), "currency": "RUB"},
             "description": f"Пополнение баланса — {settings.SHOP_NAME}",
             "return": return_url,
             "failedUrl": failed_url,

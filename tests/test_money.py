@@ -300,11 +300,30 @@ def test_gateway_for_routes_card_to_platega(monkeypatch):
     from api.services import payment_service as ps
     monkeypatch.setattr(ps.settings, "COINSO_PROJECT_ID", "1")
     monkeypatch.setattr(ps.settings, "COINSO_SECRET_KEY", "s")
+    monkeypatch.setattr(ps.settings, "COINSO_ENABLED", False)
+    assert ps.gateway_for("sbp") == "platega"  # Coinso выключен — всё через Platega
+    monkeypatch.setattr(ps.settings, "COINSO_ENABLED", True)
     assert ps.gateway_for("sbp") == "coinso"
     assert ps.gateway_for("crypto") == "coinso"
     assert ps.gateway_for("card") == "platega"
     monkeypatch.setattr(ps.settings, "COINSO_SECRET_KEY", "")
     assert ps.gateway_for("sbp") == "platega"  # Coinso не настроен — запасной шлюз
+
+
+@pytest.mark.asyncio
+async def test_platega_amount_client_pays_checkout_price(monkeypatch):
+    """СБП: комиссия Platega 8.5%, клиенту наценка 4.3% — клиент платит ровно цену чекаута."""
+    from api.services import payment_service as ps
+    from api.services import rapira_service
+
+    async def _markups(_db):
+        return {"balance": 0.0, "sbp": 4.3, "card": 4.8, "crypto": 2.5}
+    monkeypatch.setattr(rapira_service, "get_all_markups", _markups)
+
+    sent = await ps.PaymentService(None)._platega_amount(Decimal("1000"), "sbp")
+    assert sent == Decimal("961.29")  # 1043.00 / 1.085
+    # Platega добавляет 8.5% сверху → клиент видит цену чекаута (±1 коп.)
+    assert abs(sent * Decimal("1.085") - Decimal("1043.00")) <= Decimal("0.01")
 
 
 # ── Вебхук Platega: пополнение баланса ────────────────────────────────────────
